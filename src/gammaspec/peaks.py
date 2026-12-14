@@ -26,6 +26,7 @@ import warnings
 from scipy.optimize import curve_fit, OptimizeWarning
 from scipy.stats import norm, t, skewnorm, cauchy, lognorm, gamma, chi2, gennorm
 from scipy.integrate import quad
+from scipy.special import erf, erfc
 
 warnings.simplefilter("error", OptimizeWarning)
 FWHMSIG = 2.355
@@ -519,6 +520,53 @@ def _fit_bothskews_step(x, A, mu, sigma, LStep, LScale, RStep, RScale, step, BKG
 def _fit_bothskews_step_stepBKG(x, A, mu, sigma, LStep, LScale, RStep, RScale, step, BKG):
     return A * step * norm.cdf(mu - x, scale=sigma) + BKG
 
+
+def _fit_skewnorm(x, A, mu, sigma, a, step, BKG):
+    return A * (skewnorm.pdf(x, a, loc=mu, scale=sigma) + step * norm.cdf(mu - x, scale=sigma)) + BKG
+
+def _fit_skewnormBKG(x, A, mu, sigma, a, step, BKG):
+    return A * step * norm.cdf(mu - x, scale=sigma) + BKG
+
+
+
+def _fit_normal_leftskew_step(x, A, mu, sigma, LSAmp, LSSlop, step, BKG):
+    spi = np.sqrt(np.pi)/2
+    #A, mu, sigma, LSAmp, LSSlop, BKG, step = p
+    return (A*(np.exp(-(x-mu)**2/(2.*sigma**2)) + spi * sigma * LSAmp * np.exp((sigma/(2*LSSlop))**2+(x-mu)/LSSlop) * erfc(sigma/(2*LSSlop)+(x-mu)/sigma))) + (BKG + A*spi*sigma*step*erfc((x-mu)/sigma))
+    #return (A*(norm.pdf(x, loc=mu, scale=sigma) + spi * sigma * LSAmp * np.exp((sigma/(2*LSSlop))**2+(x-mu)/LSSlop) * erfc(sigma/(2*LSSlop)+(x-mu)/sigma))) + (BKG + A*spi*sigma*step*erfc((x-mu)/sigma))
+
+def _fit_normal_leftskew_stepBKG(x, A, mu, sigma, LSAmp, LSSlop, step, BKG):
+    spi = np.sqrt(np.pi)/2
+    #A, mu, sigma, LSAmp, LSSlop, BKG, step = p
+    #return (A*(np.exp(-(x-mu)**2/(2.*sigma**2)) + spi * sigma * LSAmp * np.exp((sigma/(2*LSSlop))**2+(x-mu)/LSSlop) * erfc(sigma/(2*LSSlop)+(x-mu)/sigma))) * self._PEAK[0] + (BKG + A*spi*sigma*step*erfc((x-mu)/sigma)) * self._BACKGROUND
+    return BKG + A*spi*sigma*step*erfc((x-mu)/sigma)
+
+
+
+
+def _fit_1skewnormal_stepcurve(x, A, mu, sigma, alpha, beta, step, a, b, BKG):
+    sq2 = np.sqrt(2)
+    return A * ((norm.pdf(x, loc=mu, scale=sigma)+(1+erf(alpha * x/sq2))/beta) + step * norm.cdf(mu - x, scale=sigma)) + BKG + a * (x-mu) + b * np.power(x-mu, 2)
+
+def _fit_1skewnormal_stepcurveBKG(x, A, mu, sigma, alpha, beta, step, a, b, BKG):
+    return A * step * norm.cdf(mu - x, scale=sigma) + BKG + a * (x-mu) + b * np.power(x-mu, 2)
+
+def _fit_1skewnormal_slope(x, A, mu, sigma, alpha, beta, slop, BKG):
+    sq2 = np.sqrt(2)
+    return A * (norm.pdf(x, loc=mu, scale=sigma)+(1+erf(alpha * x/sq2))/beta) + (1 + slop * (x-mu)) * BKG
+
+def _fit_1skewnormal_slopeBKG(x, A, mu, sigma, alpha, beta, slop, BKG):
+    return (1 + slop * (x-mu)) * BKG
+
+def _fit_1skewcauchy_step(x, A, mu, sigma, alpha, beta, step, BKG):
+    sq2 = np.sqrt(2)
+    return A * ((cauchy.pdf(x, loc=mu, scale=sigma)+(1+erf(alpha * x/sq2))/beta) + step * norm.cdf(mu - x, scale=sigma)) + BKG
+
+def _fit_1skewcauchy_stepBKG(x, A, mu, sigma, alpha, beta, step, BKG):
+    return A * step * norm.cdf(mu - x, scale=sigma) + BKG
+
+
+
 def _fit_normal_stepcurve(x, A, mu, sigma, step, a, b, BKG):
     return A * ((norm.pdf(x, loc=mu, scale=sigma)) + step * norm.cdf(mu - x, scale=sigma)) + BKG + a * (x-mu) + b * np.power(x-mu, 2)
 
@@ -570,7 +618,16 @@ def _get_fit(fit_string):
     Parameters
     ----------
     fit_string : str
-        string referring to a defined fit
+        string referring to a defined fit. Available choices:
+        'normal_step'
+        'normal_slope'
+        'normal_stepcurve'
+        'normal_slopecurve'
+        '1skewnormal_slope'
+        '1skewnormal_stepcurve'
+        '1skewcauchy_step'
+        'leftskewnormal_step'
+        'skewnormal_step'
 
     Return
     ------
@@ -582,7 +639,13 @@ def _get_fit(fit_string):
     choice = {'normal_step' : (_fit_normal_step, _fit_normal_stepBKG),
               'normal_slope' : (_fit_normal_slope, _fit_normal_slopeBKG),
               'normal_stepcurve' : (_fit_normal_stepcurve, _fit_normal_stepcurveBKG),
-              'normal_slopecurve' : (_fit_normal_slopecurve, _fit_normal_slopecurveBKG),}
+              'normal_slopecurve' : (_fit_normal_slopecurve, _fit_normal_slopecurveBKG),
+              '1skewnormal_slope' : (_fit_1skewnormal_slope, _fit_1skewnormal_slopeBKG),
+              '1skewnormal_stepcurve' : (_fit_1skewnormal_stepcurve, _fit_1skewnormal_stepcurveBKG),
+              '1skewcauchy_step' : (_fit_1skewcauchy_step, _fit_1skewcauchy_stepBKG),
+              'leftskewnormal_step' : (_fit_normal_leftskew_step, _fit_normal_leftskew_stepBKG),
+              'skewnormal_step' : (_fit_skewnorm, _fit_skewnormBKG),
+              }
     return choice.get(fit_string, (_fit_normal_step, _fit_normal_stepBKG))
 
 def _fit_unc(_fit, X, popt, pcov):
@@ -660,6 +723,11 @@ def _manage_fit(X, Y, centroid, s_fit, Y2=None):
                     _fit_normal_slope : ([100, centroid, 3, 0, 10], ((10, centroid-3, 1, -10, 0.01), (np.inf, centroid+3, HALFWIDTH, 10, np.inf))),
                     _fit_normal_stepcurve : ([100, centroid, 3, 0.01, 0, 0, 10], ((10, centroid-3, 1, -np.inf, -np.inf, -np.inf, 0.01), (np.inf, centroid+3, HALFWIDTH, np.inf, np.inf, np.inf, np.inf))),
                     _fit_normal_slopecurve : ([100, centroid, 3, 0, 0, 0, 10], ((10, centroid-3, 1, -np.inf, -100, -10, 0.01), (np.inf, centroid+3, HALFWIDTH, np.inf, 100, 10, np.inf))),
+                    _fit_1skewnormal_slope : ([100, centroid, 3, 0, 1000, 0, 10], ((10, centroid-3, 1, -5, 1, -10, 0.01), (np.inf, centroid+3, HALFWIDTH, 0, 10000, 10, np.inf))),
+                    _fit_1skewnormal_stepcurve : ([100, centroid, 3, 0, 1000, 0, 0, 0, 10], ((10, centroid-3, 1, -5, 1, -np.inf, -100, -10, 0.01), (np.inf, centroid+3, HALFWIDTH, 0, 10000, np.inf, 100, 10, np.inf))),
+                    _fit_1skewcauchy_step : ([100, centroid, 3, 0, 1000, 0.01, 10], ((10, centroid-3, 1, -5, 1, -np.inf, 0.01), (np.inf, centroid+3, HALFWIDTH, 0, 10000, np.inf, np.inf))),
+                    _fit_normal_leftskew_step : ([100, centroid, 3, 0, 0.15, 0.05, 1], ((10, centroid-3, 1, 0, 0.1, 0, 0.01), (np.inf, centroid+3, HALFWIDTH, 0.75, 3, 1, np.inf))),
+                    _fit_skewnorm : ([100, centroid, 3, 0, 0.01, 10], ((10, centroid-4, 1, -100, -np.inf, 0.01), (np.inf, centroid+4, HALFWIDTH, 100, np.inf, np.inf))),
                     }
 
     P0, BOUNDS = bound_choice.get(s_fit, (None, None))
