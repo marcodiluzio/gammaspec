@@ -617,7 +617,7 @@ class SpectrumChunkPHA(GammaSpectrum):#non-overlapping spectrum chunks, #conside
 
 
 class SpectrumChunk2channelPHA(GammaSpectrum):#non-overlapping spectrum chunks, #consider also loss-free counting (LFC)
-    """Class to manage non-overlapping chunks of information of the gamma spectrum (inherits from GammaSpectrum); optimized for list mode files obtained from PHA firmware
+    """Class to manage non-overlapping chunks of information of the gamma spectrum (inherits from GammaSpectrum); optimized for list mode files obtained from PSD firmware over 2 channels (channel 1: trigger signal, channel 2: saturation)
 
     Attributes
     ----------
@@ -633,15 +633,19 @@ class SpectrumChunk2channelPHA(GammaSpectrum):#non-overlapping spectrum chunks, 
     Methods
     -------
     _count_counting_time()
-        descr
+        count total counting times based on live times and dead times
     _count_counts()
-        descr
+        build the gamma spectrum based on valid triggers
     _extend_deadtime()
-        descr
+        extend deadtime for 2 consecutive overlapping triggers
+    mix()
+        mix together the list of deadtimes and the list of gatetimes
+    _extend_gate()
+        add deadtime to saturation gate timestamp list
     _check_energy_overflow()
-        descr
+        spot triggers where energy overflows the acceptable range
     _add_deadtime_to_trigger()
-        descr
+        add deadtime to trigger timestamp list
     """
     def __init__(self, trigger_times, gate_times, extended_deadtime, pileuprejection_limit, _previous_endpoint, unc_trigger=1, channels=16384, LFC=False, LFC_type='ICR'):
         """SpectrumChunkPHA class constructor
@@ -682,12 +686,12 @@ class SpectrumChunk2channelPHA(GammaSpectrum):#non-overlapping spectrum chunks, 
 
         #info silenced for the moment
         chunk_info = {}
-        #chunk_info[('original_trigger', 'length')] = len(trigger_times)
+        chunk_info[('original_trigger', 'length')] = len(trigger_times)
 
         _trigger_codes = pd.Series([row[2] for row in trigger_times], dtype=object)
         _trigger_codes = _trigger_codes.unique()
 
-        #chunk_info[('original_trigger', 'flags')] = _trigger_codes
+        chunk_info[('original_trigger', 'flags')] = _trigger_codes
 
         #explanation about this one
         self.exclude = ('StartExcl', '0x4080', 'EOverFlow', 'PileupRej')#
@@ -700,12 +704,10 @@ class SpectrumChunk2channelPHA(GammaSpectrum):#non-overlapping spectrum chunks, 
         except IndexError:
             pass
 
-        print('GATE TIMES')
-        print(gate_times)
-        print('DEAD TIMES')
-        print(self.deadtimes)
+        gate_times = self._extend_gate(gate_times, extended_deadtime)
 
-        #self._extend_deadtime(pileuprejection_limit)
+        self._extend_deadtime(pileuprejection_limit)
+        self.mix(gate_times)
 
         #dttr = np.array([_row[1] - _row[0] for _row in self.deadtimes])
         #if len(dttr) == 0:
@@ -726,20 +728,185 @@ class SpectrumChunk2channelPHA(GammaSpectrum):#non-overlapping spectrum chunks, 
         self.real_time, self.live_time, self.real_time_unc, self.live_time_unc = self._count_counting_time(unc=unc_trigger)
         self.counts = self._count_counts()
 
-    def _explore(self, gate_times):
-        gt_idx = 0
-        for row in self.deadtimes:
-            print(row)
-            while True:
-                try:
-                    if gate_times[gt_idx][0] < row[0] and gate_times[gt_idx+1][0] > row[0]:
-                        break
-                except IndexError:
-                    pass
-                gt_idx += 1
+        #Loss-Free Count mode
+        if LFC:
+            self.var = self.counts.copy() #evaluate uncertainty here
+            if LFC_type == 'ICR':
+                #OCR = len(trigger_times) / (self.live_time / 1E12)
+                OCR = len(trigger_times) / (self.real_time / 1E12)
+                #CRcorr = 1 / (1 - (extended_deadtime/1E12)*OCR)
+                CRcorr = np.exp(extended_deadtime/1E12*OCR)
+                self.counts = self.counts * CRcorr # exceptionally allowing an array of floats for self.counts
+            else:
+                self.counts = self.counts * self.real_time / self.live_time
+            self.live_time = self.real_time
+            self.live_time_unc = np.sqrt(np.power(self.live_time_unc,2) + np.power(self.real_time_unc,2))
+
+        chunk_info['total counts'] = len([0 for item in self.deadtimes if item[3] not in self.exclude])
+        chunk_info['start'] = self.start
+        chunk_info['end'] = self.end
+        chunk_info['real time'] = self.real_time/1E12
+        chunk_info['real time unc'] = self.real_time_unc/1E12
+        chunk_info['live time'] = self.live_time/1E12
+        chunk_info['live time unc'] = self.live_time_unc/1E12
+        chunk_info['LFC'] = LFC
+
+        self.chunk_info.append(pd.Series(chunk_info))
+
+    def _extend_deadtime(self, pileuprejection_limit):
+        """extend the dead time in case of overlapping triggers
+
+        Parameters
+        ----------
+        pileuprejection_limit : int
+            time span (in ps) when 2 consecutive triggers are considered pileup and both rejected
+
+        Return
+        ------
+        None
+        """
+        check_condition = [first[1] > second[0] for first, second in zip(self.deadtimes[:-1], self.deadtimes[1:])] + [False]
+
+        _idx = 0
+        while True:
+            try:
+                if check_condition[_idx] == True:
+                    #something is happening
+                    _edx = _idx + 1
+                    while check_condition[_edx] == True:
+                        _edx += 1
+
+                    #aggregation of consecutive pulses to extend the dead time
+                    #check pileup rejection
+                    if self.deadtimes[_idx+1][0] - self.deadtimes[_idx][0] < pileuprejection_limit:
+                        _flag = 'PileupRej'
+                    else:
+                        _flag = self.deadtimes[_idx][3]
+                    self.deadtimes[_idx] = (self.deadtimes[_idx][0], self.deadtimes[_edx][1], self.deadtimes[_idx][2], _flag)
+
+                    #deletion
+                    for _sweepidx in range(1, _edx - _idx + 1, 1):
+                        self.deadtimes[_idx + _sweepidx] = None
+                    _idx = _edx + 1
+
+                else:
+                    _idx += 1
+
+            except IndexError:
+                break
+
+        #filter
+        self.deadtimes = [row for row in self.deadtimes if row is not None]
+
+    def mix(self, gate_times):
+        """merge together gate_times and self.deadtimes lists to group all dead times in one place (self.deadtimes)
+
+        Parameters
+        ----------
+        gate_time : list
+            list of 2-items tuple for triggers (time, flag)
+
+        Return
+        ------
+        None
+        """
+        d_idx, g_idx = 0, 0
+        c = []
+
+        while d_idx < len(self.deadtimes) and g_idx < len(gate_times):
+
+            if self.deadtimes[d_idx][0] < gate_times[g_idx][0]:
+
+                if self.deadtimes[d_idx][1] < gate_times[g_idx][0]:
+                    c.append(self.deadtimes[d_idx])
+                elif self.deadtimes[d_idx][1] < gate_times[g_idx][1]:
+                    c.append((self.deadtimes[d_idx][0], gate_times[g_idx][1], self.deadtimes[d_idx][2], self.deadtimes[d_idx][3]))
+                else:
+                    c.append(self.deadtimes[d_idx])
+                    g_idx += 1
+
+                d_idx += 1
+
+            else:
+
+                if gate_times[g_idx][1] < self.deadtimes[d_idx][0]:
+                    c.append((gate_times[g_idx][0], gate_times[g_idx][1], -1, gate_times[g_idx][2]))
+                elif gate_times[g_idx][1] < self.deadtimes[d_idx][1]:
+                    c.append((gate_times[g_idx][0], self.deadtimes[d_idx][1], -1, gate_times[g_idx][2]))
+                else:
+                    c.append((gate_times[g_idx][0], gate_times[g_idx][1], -1, gate_times[g_idx][2]))
+                    d_idx += 1
+
+                g_idx += 1
+
+        c.extend(self.deadtimes[d_idx:])
+        c.extend([(row[0], row[1], -1, row[2]) for row in gate_times[g_idx:]])
+
+        self.deadtimes = c
+
+        check_condition = [first[1] > second[0] for first, second in zip(self.deadtimes[:-1], self.deadtimes[1:])] + [False]
+
+        _idx = 0
+        while True:
+            try:
+                if check_condition[_idx] == True:
+                    #something is happening
+                    _edx = _idx + 1
+                    while check_condition[_edx] == True:
+                        _edx += 1
+
+                    #aggregation of consecutive pulses to extend the dead time
+                    self.deadtimes[_idx] = (self.deadtimes[_idx][0], self.deadtimes[_edx][1], self.deadtimes[_idx][2], self.deadtimes[_idx][3])
+
+                    #deletion
+                    for _sweepidx in range(1, _edx - _idx + 1, 1):
+                        self.deadtimes[_idx + _sweepidx] = None
+                    _idx = _edx + 1
+
+                else:
+                    _idx += 1
+
+            except IndexError:
+                break
+
+        #filter
+        self.deadtimes = [row for row in self.deadtimes if row is not None]
+
+    def _extend_gate(self, gate_time, dead_time):
+        """add trailing extended dead time to each trigger in gate_time
+
+        Parameters
+        ----------
+        gate_time : list
+            list of 3-items tuple for triggers (time, flag)
+        dead_time : int
+            extended dead time to apply to triggers, in femtoseconds
+
+        Return
+        ------
+        extended_dead_time_signal_sequence : list
+            list of 3-items tuple for triggers (time, time + extended dead time, flag)
+        """
+        ext_gate_times = [(line[0], line[0]+dead_time, self.exclude[1]) for line in gate_time]
+
+        check = [False]
+        for aft, prev in zip(ext_gate_times[1:], ext_gate_times[:-1]):
+            if aft[0] < prev[1]:
+                check.append(True)
+            else:
+                check.append(False)
+
+        if np.sum(check) > 0:
+            for idx, _ck in enumerate(check):
+                if _ck == True:
+                    ext_gate_times[idx] = (ext_gate_times[idx-1][0], ext_gate_times[idx][1], ext_gate_times[idx][2])
+                    ext_gate_times[idx-1] = None
+            ext_gate_times = [line for line in ext_gate_times if line is not None]
+
+        return ext_gate_times
 
     def _check_energy_overflow(self, row, dead_time):
-        """add trailing extended dead time to each trigger in signal_sequence
+        """spot triggers where energy overflows the acceptable range and add deadtime to trigger
 
         Parameters
         ----------
@@ -2372,6 +2539,285 @@ def manage_stream_digitized_data_timeFPGA(filename, chunksize=100000, extended_d
         print(f'{spectrum_counter:03d} (excluded)')
 
     return _produce_decay_dataframe(decay_data, source=source), spectra_collection
+
+
+
+
+
+def manage_stream_digitized_data_time2channels(filename_triggers, filename_gate, chunksize=100000, extended_deadtime=100, pileuprejection_limit=0.5, spectrum_channels=16384, verbose=True, LFC=False, LFC_type='ICR', condition_options={}, peak_animation=True, source=0, exclude_last=False, two_tau=0.0, two_tau_unc=0.0, fit=''):#maybe loss-free counting (LFC)
+    """Save a series of spectra from the stream of a single list mode file and return a summary dataframe; much faster than the one dedicated to peak uncertainty and more consistent on acquisition times
+
+    Parameters
+    ----------
+    filename_triggers : str (path)
+        name of the gamma spectrum in list mode file (triggers)
+    filename_gate : str (path)
+        name of the gamma spectrum in list mode file (gate saturation)
+    chunksize : int
+        number of rows to elaborate at each iteration; corresponds to the resolution of the peak (default 100000)
+    extended_deadtime : float
+        time in us (default 100)
+    pileuprejection_limit : float
+        time limit in which two successive triggers are both excluded, in microseconds (default 0.5)
+    spectrum_channels : int
+        number of channels in the spectrum (default 16384)
+    verbose : bool
+        display information during elaboration (default True)
+    LFC : bool
+        whether perform elaboration in loss-free counts method, useful for spectra with rapidly changing dead times (default False)
+    LFC_type : str
+        kind of correction to perform to obtain 0 dead time (default 'ICR').
+        valid options are:
+        'ICR'  : correction based on the input count rate (1 - t * ICR)
+        'time' : correction based on ratio between real and live times (real / live)
+    condition_options : dict
+        dict with conditions to trigger the closure of a spectrum. Can contain pairs key : value, such as
+        'real_time' : numeric #real time in seconds
+        'live_time' : numeric #live time in seconds
+        'centroid'  : int #centroid of the peak (int)
+        'peak_runc' : float #percent relative uncertainty of peak (float)
+        'roi'       : (tuple of ints of lenght 2) #limits of the ROI as int indexes (lower-limit, upper-limit)
+        'bkg_nch'   : (tuple of ints of lenght 2) #number of channles to use for background calculation (lower-background channels, upper-background channels)
+    peak_animation : bool
+        whether show the peak fitting in the selected ROI (default True)
+    source : int
+        id for the stream data, a nice way to discriminate between multiple decays for the same isotope (default 0)
+    exclude_last : bool
+        whether to exclude the last chunk of incomplete information (default False)
+    two_tau : float
+        2t experimental value in microseconds defined as the gradient of lnA versus R (default 0.0)
+    two_tau_unc : float
+        standard uncertainty of two_tau in microseconds (default 0.0)
+    fit : str
+        code to recall a specific fit from peaks module (default "")
+
+    Return
+    ------
+    decay_data_df : pd.DataFrame
+        dataframe containing relevant information of all the saved spectra
+    spectra_collection : list
+        list of spectrum objects obtained from the elaboration
+    """
+
+    cond_RT = condition_options.get('real_time', None)
+    cond_ROI = condition_options.get('roi', (0, spectrum_channels-1))
+    cond_PK = condition_options.get('centroid', -1)
+    cond_BKG_CH = condition_options.get('bkg_nch', (10, 10))
+    decay_data = []
+    spectra_collection = []
+
+    if cond_RT is None:
+        raise ValueError('condition for "real_time" is required')
+
+    #fit selection
+    _peakfit, _BKGfit = pk_elab._get_fit(fit)
+
+    #date information
+    date_from_trigger_file = retrieve_date(filename_triggers)
+    date_from_gate_file = retrieve_date(filename_gate)
+
+    if date_from_trigger_file != date_from_gate_file:
+        raise TypeError('The two list mode files need to have the same start acquisition date')
+
+    Ecalib_fromfile = retrieve_Ecalibration(filename_triggers)
+
+    #for pileup correction factor
+    try:
+        two_tau, two_tau_unc = float(two_tau)/1E6, float(two_tau_unc)/1E6
+    except (TypeError, ValueError):
+        two_tau, two_tau_unc = 0.0, 0.0
+
+    with pd.read_csv(filename_triggers, sep=';', header=0, names=('BOARD', 'CHANNEL', 'TIMETAG', 'ENERGY', 'FLAGS', 'PROBE_CODE'), chunksize=chunksize, comment='#') as spectrum_file:
+        #initialize the spectrum
+        spectrum = GammaSpectrum(channels=spectrum_channels, var=np.zeros(spectrum_channels))
+        spectrum.extended_dead_time = str(extended_deadtime)
+
+        _previous_endpoint = 0
+        reference_date = date_from_trigger_file if date_from_trigger_file is not None else datetime.datetime.today()
+        spectrum_counter = 0
+
+        #default fit parameters
+        X = np.arange(cond_ROI[0], cond_ROI[1]+1)
+
+        if peak_animation:
+            plt.ion()
+            fig, ax = plt.subplots(nrows=1, ncols=1)
+            yinit = np.array([np.nan for _ in X])
+            _line_spectrum = ax.plot(X, yinit, linestyle='-', color='grey', linewidth=1, marker='')
+            _title = ax.set_title(f"{spectrum_counter:03d} | real: {spectrum.real_time / 1E12:.0f} s")
+            ax.set_xlim(np.min(X), np.max(X))
+
+        #initial condition
+        realtimelimit = _previous_endpoint + cond_RT * 1E12
+
+        for chunk in spectrum_file:
+
+            minTT = np.min(chunk['TIMETAG'])
+            maxTT = np.max(chunk['TIMETAG'])
+
+            gate_chunk = []
+            with pd.read_csv(filename_gate, sep=';', header=0, names=('BOARD', 'CHANNEL', 'TIMETAG', 'ENERGY', 'FLAGS', 'PROBE_CODE'), chunksize=chunksize, comment='#') as gate_file:
+                for chunkG in gate_file:
+                    if np.max(chunkG['TIMETAG']) < minTT or np.min(chunkG['TIMETAG']) > maxTT:
+                        pass
+                    else:
+                        gate_chunk.append(chunkG)
+            gate_chunk = pd.concat(gate_chunk)
+            _Tfilt = (gate_chunk['TIMETAG'] > minTT) & (gate_chunk['TIMETAG'] < maxTT)
+            gate_chunk = gate_chunk[_Tfilt]
+
+            while realtimelimit < np.max(chunk['TIMETAG']):
+                _filter_time = chunk['TIMETAG'] < realtimelimit
+                _filter_timegate = gate_chunk['TIMETAG'] < realtimelimit
+
+                local_ch = SpectrumChunk2channelPHA([(trigger_time, energy, flag) for trigger_time, energy, flag in zip(chunk[_filter_time]['TIMETAG'], chunk[_filter_time]['ENERGY'], chunk[_filter_time]['PROBE_CODE'])], [(trigger_time, flag) for trigger_time, flag in zip(gate_chunk[_filter_timegate]['TIMETAG'], gate_chunk[_filter_timegate]['PROBE_CODE'])], extended_deadtime, pileuprejection_limit, _previous_endpoint, channels=spectrum.channels, LFC=LFC, LFC_type=LFC_type)
+
+                _previous_endpoint = local_ch.end
+                #add chunk's information to the total spectrum
+                spectrum += local_ch
+                if verbose:
+                    if LFC:
+                        comment = 'LFC'
+                    else:
+                        comment = ''
+                    print(f'REAL: {spectrum.real_time / 1E12:.1f} s ({(1-spectrum.live_time/spectrum.real_time)*100:.1f} %) {comment}')
+
+                spectrum.extended_dead_time = str(extended_deadtime)
+                if LFC:
+                    spectrum.counts = np.round(spectrum.counts).astype(int)
+
+                if cond_RT * 1E12 > spectrum.real_time:
+                    liveadd = cond_RT * 1E12 - spectrum.real_time
+                    spectrum.real_time += liveadd
+                    spectrum.live_time += liveadd
+
+                fit_peak, urfit_peak = 0.0, 1.0
+                int_peak, urint_peak = 0.0, 1.0
+                pup_corr, upup_corr = 1.0, 0.0
+                centr = 0
+
+                #check all conditions anyway?
+                if cond_ROI[1] > cond_PK and cond_ROI[0] < cond_PK:
+                    Y = spectrum.counts[X] + 0.001
+                    try:
+                        Y2 = spectrum.var[X] + 0.001
+                    except Exception:
+                        Y2 = None
+                    popt, pcov = pk_elab._manage_fit(X, Y, cond_PK, _peakfit, Y2=spectrum.var)
+
+                    if popt[0] is not None:
+                        fit_peak = popt[0]
+                        urfit_peak = (np.sqrt(np.diag(pcov))[0] / fit_peak) * 100
+                    else:
+                        fit_peak = 0
+                        urfit_peak = 100
+
+                    spcICR, uspcICR = spectrum.input_count_rate()
+                    pup_corr, upup_corr = pk_elab.evaluate_pileup_correction(spcICR, uspcICR, two_tau, two_tau_unc)
+                    centr = popt[1]
+
+                if cond_BKG_CH[0] + cond_BKG_CH[1] < cond_ROI[1] - cond_ROI[0]:
+                    int_peak, urint_peak = pk_elab._peak_integral(spectrum, cond_ROI, cond_BKG_CH)
+
+                if peak_animation:
+
+                    CR = spectrum.defined_spectrum_integral(X[0], X[-1]) / (spectrum.live_time / 1E12)
+
+                    if LFC:
+                        ast = '*'
+                    else:
+                        ast = ''
+
+                    _title.set_text(rf"{spectrum_counter:03d} | real: {spectrum.real_time / 1E12:.0f} s (DT{ast}: {(1-spectrum.live_time/spectrum.real_time)*100:.1f} %), CR: {CR:.1f} s$^{{-1}}$")
+
+                    _line_spectrum[0].set_ydata(spectrum.counts[X] + 0.001)
+
+                    ax.set_ylim(0, np.max(spectrum.counts[X])*1.05+10)
+                    fig.tight_layout()
+                    plt.draw()
+                    plt.pause(0.25)
+
+                print(f'spectrum {spectrum_counter:03d} terminated')
+                spectrum, spectrum_counter, reference_date, sinfo, spectra_collection = _make_spectrum(spectrum, spectrum_counter, reference_date, fit_peak, fit_peak*urfit_peak/100, int_peak, int_peak*urint_peak/100, pup_corr, upup_corr, centr=centr, source=source, spectrum_collection=spectra_collection)
+                decay_data.append(sinfo)
+
+                chunk = chunk[~_filter_time]
+                realtimelimit = _previous_endpoint + cond_RT * 1E12
+
+            local_ch = SpectrumChunk2channelPHA([(trigger_time, energy, flag) for trigger_time, energy, flag in zip(chunk['TIMETAG'], chunk['ENERGY'], chunk['PROBE_CODE'])], [(trigger_time, flag) for trigger_time, flag in zip(gate_chunk['TIMETAG'], gate_chunk['PROBE_CODE'])], extended_deadtime, pileuprejection_limit, _previous_endpoint, channels=spectrum.channels, LFC=LFC, LFC_type=LFC_type)
+
+            _previous_endpoint = local_ch.end
+            #add chunk's information to the total spectrum
+            spectrum += local_ch
+            if verbose:
+                if LFC:
+                    comment = 'LFC'
+                else:
+                    comment = ''
+                print(f'REAL: {spectrum.real_time / 1E12:.1f} s ({(1-spectrum.live_time/spectrum.real_time)*100:.1f} %) {comment}')
+
+            if peak_animation:
+
+                CR = spectrum.defined_spectrum_integral(X[0], X[-1]) / (spectrum.live_time / 1E12)
+
+                if LFC:
+                    ast = '*'
+                else:
+                    ast = ''
+
+                _title.set_text(rf"{spectrum_counter:03d} | real: {spectrum.real_time / 1E12:.0f} s (DT{ast}: {(1-spectrum.live_time/spectrum.real_time)*100:.1f} %), CR: {CR:.1f} s$^{{-1}}$")
+
+                _line_spectrum[0].set_ydata(spectrum.counts[X] + 0.001)
+
+                ax.set_ylim(0, np.max(spectrum.counts[X])*1.05+10)
+                fig.tight_layout()
+                plt.draw()
+                plt.pause(0.25)
+
+    spectrum.extended_dead_time = str(extended_deadtime)
+    if LFC:
+        spectrum.counts = np.round(spectrum.counts).astype(int)
+
+    fit_peak, urfit_peak = 0.0, 1.0
+    int_peak, urint_peak = 0.0, 1.0
+    pup_corr, upup_corr = 1.0, 0.0
+    centr = 0
+
+    #check all conditions anyway?
+    if cond_ROI[1] > cond_PK and cond_ROI[0] < cond_PK:
+        Y = spectrum.counts[X] + 0.001
+        try:
+            Y2 = spectrum.var[X] + 0.001
+        except Exception:
+            Y2 = None
+        popt, pcov = pk_elab._manage_fit(X, Y, cond_PK, _peakfit, Y2=spectrum.var)
+        if popt[0] is not None:
+            fit_peak = popt[0]
+            urfit_peak = (np.sqrt(np.diag(pcov))[0] / fit_peak) * 100
+        else:
+            fit_peak = 0
+            urfit_peak = 100
+
+        spcICR, uspcICR = spectrum.input_count_rate()
+        pup_corr, upup_corr = pk_elab.evaluate_pileup_correction(spcICR, uspcICR, two_tau, two_tau_unc)
+        centr = popt[1]
+
+    if cond_BKG_CH[0] + cond_BKG_CH[1] < cond_ROI[1] - cond_ROI[0]:
+        int_peak, urint_peak = pk_elab._peak_integral(spectrum, cond_ROI, cond_BKG_CH)
+
+    spectrum_counter = -1
+
+    if not exclude_last:
+        spectrum, spectrum_counter, reference_date, sinfo, spectra_collection = _make_spectrum(spectrum, spectrum_counter, reference_date, fit_peak, fit_peak*urfit_peak/100, int_peak, int_peak*urint_peak/100, pup_corr, upup_corr, centr=centr, source=source, spectrum_collection=spectra_collection)
+        decay_data.append(sinfo)
+        print(f'{spectrum_counter:03d}')
+    else:
+        print(f'{spectrum_counter:03d} (excluded)')
+
+    return _produce_decay_dataframe(decay_data, source=source), spectra_collection
+
+
+
 
 
 def open_digitized_spectrumPHA(filename, chunksize=100000, channel_signal=None, extended_deadtime=100, pileuprejection_limit=0.5, spectrum_channels=16384, verbose=True, LFC=False, LFC_type='ICR'):#maybe loss-free counting (LFC)

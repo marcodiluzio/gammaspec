@@ -285,7 +285,7 @@ class RegionFinder:
         self.ITP_Reg_E.grid(row=1, column=6, padx=3)
 
         self._functions_CCB = ttk.Combobox(single_region_info, width=18, state='readonly')
-        self._functions_CCB['values'] = ('normal_step', 'normal_slope', 'normal_stepcurve', 'normal_slopecurve')
+        self._functions_CCB['values'] = ('normal_step', 'normal_slope', 'normal_stepcurve', 'normal_slopecurve', '1skewnormal_slope', '1skewnormal_stepcurve', '1skewcauchy_step', 'leftskewnormal_step', 'skewnormal_step')
         self._functions_CCB.grid(row=1, column=7, padx=3)
         self._functions_CCB.set(self._functions_CCB['values'][0])
 
