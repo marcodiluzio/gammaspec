@@ -1293,6 +1293,75 @@ def open_preserved_object(pickled_filename):
 #    with open(pickled_spectrum_filename, 'rb') as handle:
 #        return pickle.load(handle)
 
+def _make_delayed_spectrum(spectrum, spectrum_counter, reference_date, _previous_endpoint, Nfit, uNfit, Nint, uNint, pupcorr, upupcorr, centr=0, source=0, spectrum_collection=None):
+    """Save current spectrum and return newly initialized spectrum and updated spectrum_counter and reference_date
+
+    Parameters
+    ----------
+    spectrum : str (path)
+        name of the gamma spectrum in list mode file
+    spectrum_counter : int
+        counter of the current spectrum
+    reference_date : int
+        descr
+    Nfit : float
+        net area evaluated by fitting procedure
+    uNfit : float
+        uncertainty of Nfit
+    Nint : float
+        net area evaluated by numeric integration of peak
+    uNint : float
+        uncertainty of Nint
+    pupcorr : float
+        value for pileup correction factor
+    upupcorr : float
+        uncertainty of pileup correcion
+    centr : float
+        fitted centroid of the investigated peak (default 0)
+    source : int
+        descr (default 0)
+    spectrum_collection : list (or None)
+        list to store the created spectrum objects (default None)
+
+    Return
+    ------
+    spectrum : GammaSpectrum
+        newly initialized spectrum
+    spectrum_counter : int
+        spectrum_counter + 1
+    reference_date : int
+        reference_date + real time of the previous spectrum
+    s_info : pd.Series
+        Series containing the most relevant information about the spectrum
+    """
+    spectrum_channels = spectrum.channels
+    extended_deadtime = spectrum.extended_dead_time
+
+    dt = reference_date + datetime.timedelta(microseconds=_previous_endpoint/1E6)
+
+    spectrum.datetime = dt
+
+    add_info = {'start_date':reference_date}
+    fname=f'spectrum_{source}_EDT{extended_deadtime}_{spectrum_counter:03d}.n42'
+    spectrum.o_filename = fname
+    spectrum._saven42(filename=fname, add_info=add_info, full=False)
+
+    if spectrum_collection is not None:
+        spectrum_collection.append(spectrum)
+
+    #important data for decay measurement
+    data = {'id':spectrum_counter, 'meas_date':dt, 'meas_time':spectrum.real_time/1E12, 'live_time':spectrum.live_time/1E12, 'live_time_u':spectrum.live_time_unc/1E12, 'meas_dead_time':1-np.true_divide(spectrum.live_time, spectrum.real_time), 'ext_dead_time':extended_deadtime, 'N_fit':Nfit, 'uN_fit':uNfit, 'N_int':Nint, 'uN_int':uNint, 'pupcorr':pupcorr, 'upupcorr':upupcorr, 'centroid':centr, 'filename':fname}
+    s_info = pd.Series(data)
+
+    #initialize new spectrum
+    #reference_date += datetime.timedelta(microseconds=spectrum.real_time/1E6)
+    #reference_date += datetime.timedelta(microseconds=_previous_endpoint/1E6)
+    spectrum = GammaSpectrum(channels=spectrum_channels, var=np.zeros(spectrum_channels))
+    spectrum.extended_dead_time = str(extended_deadtime)
+    spectrum_counter += 1
+
+    return spectrum, spectrum_counter, reference_date, s_info, spectrum_collection
+
 def _make_spectrum(spectrum, spectrum_counter, reference_date, Nfit, uNfit, Nint, uNint, pupcorr, upupcorr, centr=0, source=0, spectrum_collection=None):
     """Save current spectrum and return newly initialized spectrum and updated spectrum_counter and reference_date
 
@@ -1789,6 +1858,318 @@ def manage_stream_digitized_data(filename, chunksize=100000, channel_signal=None
         print(f'{spectrum_counter:03d} (excluded)')
 
     return _produce_decay_dataframe(decay_data, source=source), spectra_collection
+
+
+
+
+
+def manage_stream_digitized_data_time_and_unc(filename, chunksize=100000, channel_signal=None, extended_deadtime=100, pileuprejection_limit=0.5, spectrum_channels=16384, verbose=True, LFC=False, LFC_type='ICR', condition_options={}, peak_animation=True, source=0, exclude_last=False, two_tau=0.0, two_tau_unc=0.0, fit=''):#maybe loss-free counting (LFC)
+    """Save a series of spectra from the stream of a single list mode file and return a summary dataframe; it saves a spectrum starting every real time selected but keeping the same uncertainty of the elaborated peak
+
+    Parameters
+    ----------
+    filename : str (path)
+        name of the gamma spectrum in list mode file
+    chunksize : int
+        number of rows to elaborate at each iteration; corresponds to the resolution of the peak (default 100000)
+    channel_signal : int
+        index of the channel to be analyzed; if the list mode file comes from a single channel this could be neglected (default None)
+    extended_deadtime : float
+        time in us (default 100)
+    pileuprejection_limit : float
+        time limit in which two successive triggers are both excluded, in microseconds (default 0.5)
+    spectrum_channels : int
+        number of channels in the spectrum (default 16384)
+    verbose : bool
+        display information during elaboration (default True)
+    LFC : bool
+        whether perform elaboration in loss-free counts method, useful for spectra with rapidly changing dead times (default False)
+    LFC_type : str
+        kind of correction to perform to obtain 0 dead time (default 'ICR').
+        valid options are:
+        'ICR'  : correction based on the input count rate (1 - t * ICR)
+        'time' : correction based on ratio between real and live times (real / live)
+    condition_options : dict
+        dict with conditions to trigger the closure of a spectrum. Can contain pairs key : value, such as
+        'real_time' : numeric #real time in seconds
+        'live_time' : numeric #live time in seconds
+        'centroid'  : int #centroid of the peak (int)
+        'peak_runc' : float #percent relative uncertainty of peak (float)
+        'roi'       : (tuple of ints of lenght 2) #limits of the ROI as int indexes (lower-limit, upper-limit)
+        'bkg_nch'   : (tuple of ints of lenght 2) #number of channles to use for background calculation (lower-background channels, upper-background channels)
+    peak_animation : bool
+        whether show the peak fitting in the selected ROI (default True)
+    source : int
+        id for the stream data, a nice way to discriminate between multiple decays for the same isotope (default 0)
+    exclude_last : bool
+        whether to exclude the last chunk of incomplete information (default False)
+    two_tau : float
+        2t experimental value in microseconds defined as the gradient of lnA versus R (default 0.0)
+    two_tau_unc : float
+        standard uncertainty of two_tau in microseconds (default 0.0)
+    fit : str
+        code to recall a specific fit from peaks module (default "")
+
+    Return
+    ------
+    decay_data_df : pd.DataFrame
+        dataframe containing relevant information of all the saved spectra
+    spectra_collection : list
+        list of spectrum objects obtained from the elaboration
+    """
+
+    cond_RT = condition_options.get('real_time', None)
+    cond_ROI = condition_options.get('roi', None)#(0, spectrum_channels-1))
+    cond_PK = condition_options.get('centroid', None)#-1)
+    cond_PK_UNC = condition_options.get('peak_runc', None)
+    cond_BKG_CH = condition_options.get('bkg_nch', (10, 10))
+    decay_data = []
+    spectra_collection = []
+
+    if cond_RT is None:
+        raise ValueError('condition for "real_time" is required')
+    if cond_ROI is None:
+        raise ValueError('condition for "roi" is required')
+    if cond_PK is None:
+        raise ValueError('condition for "centroid" is required')
+    #if cond_PK
+    if cond_PK_UNC is None:
+        raise ValueError('condition for "peak_runc" is required')
+
+    #fit selection
+    _peakfit, _BKGfit = pk_elab._get_fit(fit)
+
+    #date information
+    date_from_file = retrieve_date(filename)
+
+    #for pileup correction factor
+    try:
+        two_tau, two_tau_unc = float(two_tau)/1E6, float(two_tau_unc)/1E6
+    except (TypeError, ValueError):
+        two_tau, two_tau_unc = 0.0, 0.0
+
+    with pd.read_csv(filename, sep=';', header=0, names=('BOARD', 'CHANNEL', 'TIMETAG', 'ENERGY', 'FLAGS', 'PROBE_CODE'), chunksize=chunksize, comment='#') as spectrum_file:
+        #initialize the spectrum
+        spectrum = GammaSpectrum(channels=spectrum_channels, var=np.zeros(spectrum_channels))
+        spectrum.extended_dead_time = str(extended_deadtime)
+
+        _previous_endpoint = 0
+        reference_date = date_from_file if date_from_file is not None else datetime.datetime.today()
+        spectrum_counter = 0
+
+        #default fit parameters
+        X = np.arange(cond_ROI[0], cond_ROI[1]+1)
+
+        if peak_animation:
+            plt.ion()
+            fig, ax = plt.subplots(nrows=1, ncols=1)
+            yinit = np.array([np.nan for _ in X])
+            _line_spectrum = ax.plot(X, yinit, linestyle='-', color='grey', linewidth=1, marker='')
+            _title = ax.set_title(f"{spectrum_counter:03d} | real: {spectrum.real_time / 1E12:.0f} s")
+            ax.set_xlim(np.min(X), np.max(X))
+
+        #initial condition
+        realtimelimit = _previous_endpoint + cond_RT * 1E12
+        recording = True #option
+
+        for chunk in spectrum_file:
+
+            if not recording:
+                print(f'NOT RECORDING, {_previous_endpoint/1E12:.0f}')
+
+            while realtimelimit < np.max(chunk['TIMETAG']):
+                _filter_time = chunk['TIMETAG'] < realtimelimit
+
+                local_ch = SpectrumChunkPHA([(trigger_time, energy, flag) for trigger_time, energy, flag in zip(chunk[_filter_time]['TIMETAG'], chunk[_filter_time]['ENERGY'], chunk[_filter_time]['PROBE_CODE'])], extended_deadtime, pileuprejection_limit, _previous_endpoint, channels=spectrum.channels, LFC=LFC, LFC_type=LFC_type)
+
+                _previous_endpoint = local_ch.end
+                    #add chunk's information to the total spectrum
+
+                if recording:
+                    spectrum += local_ch
+                    if verbose:
+                        if LFC:
+                            comment = 'LFC'
+                        else:
+                            comment = ''
+                        print(f'REAL: {spectrum.real_time / 1E12:.1f} s ({(1-spectrum.live_time/spectrum.real_time)*100:.1f} %) {comment}')
+
+                    spectrum.extended_dead_time = str(extended_deadtime)
+                    if LFC:
+                        spectrum.counts = np.round(spectrum.counts).astype(int)
+
+                    if cond_RT * 1E12 > spectrum.real_time:
+                        liveadd = cond_RT * 1E12 - spectrum.real_time
+                        spectrum.real_time += liveadd
+                        spectrum.live_time += liveadd
+
+                    fit_peak, urfit_peak = 0.0, 1.0
+                    int_peak, urint_peak = 0.0, 1.0
+                    pup_corr, upup_corr = 1.0, 0.0
+                    centr = 0
+
+                    #check all conditions anyway?
+                    if cond_ROI[1] > cond_PK and cond_ROI[0] < cond_PK:
+                        Y = spectrum.counts[X] + 0.001
+                        try:
+                            Y2 = spectrum.var[X] + 0.001
+                        except Exception:
+                            Y2 = None
+                        popt, pcov = pk_elab._manage_fit(X, Y, cond_PK, _peakfit, Y2=spectrum.var)
+
+                        if popt[0] is not None:
+                            fit_peak = popt[0]
+                            urfit_peak = (np.sqrt(np.diag(pcov))[0] / fit_peak) * 100
+                        else:
+                            fit_peak = 0
+                            urfit_peak = 100
+
+                        spcICR, uspcICR = spectrum.input_count_rate()
+                        pup_corr, upup_corr = pk_elab.evaluate_pileup_correction(spcICR, uspcICR, two_tau, two_tau_unc)
+                        centr = popt[1]
+
+                    if cond_BKG_CH[0] + cond_BKG_CH[1] < cond_ROI[1] - cond_ROI[0]:
+                        int_peak, urint_peak = pk_elab._peak_integral(spectrum, cond_ROI, cond_BKG_CH)
+
+                    if peak_animation:
+
+                        CR = spectrum.defined_spectrum_integral(X[0], X[-1]) / (spectrum.live_time / 1E12)
+
+                        if LFC:
+                            ast = '*'
+                        else:
+                            ast = ''
+
+                        _title.set_text(rf"{spectrum_counter:03d} | real: {spectrum.real_time / 1E12:.0f} s (DT{ast}: {1-spectrum.live_time/spectrum.real_time:.1f} %), CR: {CR:.1f} s$^{{-1}}$")
+
+                        _line_spectrum[0].set_ydata(spectrum.counts[X] + 0.001)
+
+                        ax.set_ylim(0, np.max(spectrum.counts[X])*1.05+10)
+                        fig.tight_layout()
+                        plt.draw()
+                        plt.pause(0.25)
+
+                    print(f'spectrum {spectrum_counter:03d} terminated')
+                    spectrum, spectrum_counter, reference_date, sinfo, spectra_collection = _make_delayed_spectrum(spectrum, spectrum_counter, reference_date, _previous_endpoint, fit_peak, fit_peak*urfit_peak/100, int_peak, int_peak*urint_peak/100, pup_corr, upup_corr, centr=centr, source=source, spectrum_collection=spectra_collection)
+                    decay_data.append(sinfo)
+
+                chunk = chunk[~_filter_time]
+                realtimelimit = _previous_endpoint + cond_RT * 1E12
+
+                recording = True
+
+            local_ch = SpectrumChunkPHA([(trigger_time, energy, flag) for trigger_time, energy, flag in zip(chunk['TIMETAG'], chunk['ENERGY'], chunk['PROBE_CODE'])], extended_deadtime, pileuprejection_limit, _previous_endpoint, channels=spectrum.channels, LFC=LFC, LFC_type=LFC_type)
+
+            _previous_endpoint = local_ch.end
+                #add chunk's information to the total spectrum
+            if recording:
+                spectrum += local_ch
+                if verbose:
+                    if LFC:
+                        comment = 'LFC'
+                    else:
+                        comment = ''
+                    print(f'REAL: {spectrum.real_time / 1E12:.1f} s ({(1-spectrum.live_time/spectrum.real_time)*100:.1f} %) {comment}')
+
+                if peak_animation:
+
+                    CR = spectrum.defined_spectrum_integral(X[0], X[-1]) / (spectrum.live_time / 1E12)
+
+                    if LFC:
+                        ast = '*'
+                    else:
+                        ast = ''
+
+                    _title.set_text(rf"{spectrum_counter:03d} | real: {spectrum.real_time / 1E12:.0f} s (DT{ast}: {1-spectrum.live_time/spectrum.real_time:.1f} %), CR: {CR:.1f} s$^{{-1}}$")
+
+                    _line_spectrum[0].set_ydata(spectrum.counts[X] + 0.001)
+
+                    ax.set_ylim(0, np.max(spectrum.counts[X])*1.05+10)
+                    fig.tight_layout()
+                    plt.draw()
+                    plt.pause(0.25)
+
+                fit_peak, urfit_peak = 0.0, 1.0
+                int_peak, urint_peak = 0.0, 1.0
+                pup_corr, upup_corr = 1.0, 0.0
+                centr = 0
+
+                #check all conditions anyway?
+                if cond_ROI[1] > cond_PK and cond_ROI[0] < cond_PK:
+                    Y = spectrum.counts[X] + 0.001
+                    try:
+                        Y2 = spectrum.var[X] + 0.001
+                    except Exception:
+                        Y2 = None
+                    popt, pcov = pk_elab._manage_fit(X, Y, cond_PK, _peakfit, Y2=spectrum.var)
+
+                    if popt[0] is not None:
+                        fit_peak = popt[0]
+                        urfit_peak = (np.sqrt(np.diag(pcov))[0] / fit_peak) * 100
+                    else:
+                        fit_peak = 0
+                        urfit_peak = 100
+
+                    spcICR, uspcICR = spectrum.input_count_rate()
+                    pup_corr, upup_corr = pk_elab.evaluate_pileup_correction(spcICR, uspcICR, two_tau, two_tau_unc)
+                    centr = popt[1]
+
+                if cond_BKG_CH[0] + cond_BKG_CH[1] < cond_ROI[1] - cond_ROI[0]:
+                    int_peak, urint_peak = pk_elab._peak_integral(spectrum, cond_ROI, cond_BKG_CH)
+
+                if cond_PK_UNC is not None and urfit_peak < cond_PK_UNC:
+                    spectrum.extended_dead_time = str(extended_deadtime)
+                    if LFC:
+                        spectrum.counts = np.round(spectrum.counts).astype(int)
+
+                    print(f'spectrum {spectrum_counter:03d} terminated')
+                    spectrum, spectrum_counter, reference_date, sinfo, spectra_collection = _make_delayed_spectrum(spectrum, spectrum_counter, reference_date, _previous_endpoint, fit_peak, fit_peak*urfit_peak/100, int_peak, int_peak*urint_peak/100, pup_corr, upup_corr, centr=centr, source=source, spectrum_collection=spectra_collection)
+                    decay_data.append(sinfo)#I think a change in make_spectrum is necessary
+
+                    recording = False
+
+    spectrum.extended_dead_time = str(extended_deadtime)
+    if LFC:
+        spectrum.counts = np.round(spectrum.counts).astype(int)
+
+    fit_peak, urfit_peak = 0.0, 1.0
+    int_peak, urint_peak = 0.0, 1.0
+    pup_corr, upup_corr = 1.0, 0.0
+    centr = 0
+
+    #check all conditions anyway?
+    if cond_ROI[1] > cond_PK and cond_ROI[0] < cond_PK:
+        Y = spectrum.counts[X] + 0.001
+        try:
+            Y2 = spectrum.var[X] + 0.001
+        except Exception:
+            Y2 = None
+        popt, pcov = pk_elab._manage_fit(X, Y, cond_PK, _peakfit, Y2=spectrum.var)
+        if popt[0] is not None:
+            fit_peak = popt[0]
+            urfit_peak = (np.sqrt(np.diag(pcov))[0] / fit_peak) * 100
+        else:
+            fit_peak = 0
+            urfit_peak = 100
+
+        spcICR, uspcICR = spectrum.input_count_rate()
+        pup_corr, upup_corr = pk_elab.evaluate_pileup_correction(spcICR, uspcICR, two_tau, two_tau_unc)
+        centr = popt[1]
+
+    if cond_BKG_CH[0] + cond_BKG_CH[1] < cond_ROI[1] - cond_ROI[0]:
+        int_peak, urint_peak = pk_elab._peak_integral(spectrum, cond_ROI, cond_BKG_CH)
+
+    spectrum_counter = -1
+
+    if not exclude_last:
+        spectrum, spectrum_counter, reference_date, sinfo, spectra_collection = _make_delayed_spectrum(spectrum, spectrum_counter, reference_date, _previous_endpoint, fit_peak, fit_peak*urfit_peak/100, int_peak, int_peak*urint_peak/100, pup_corr, upup_corr, centr=centr, source=source, spectrum_collection=spectra_collection)
+        decay_data.append(sinfo)
+        print(f'{spectrum_counter:03d}')
+    else:
+        print(f'{spectrum_counter:03d} (excluded)')
+
+    return _produce_decay_dataframe(decay_data, source=source), spectra_collection
+
 
 
 def manage_stream_digitized_data_time(filename, chunksize=100000, channel_signal=None, extended_deadtime=100, pileuprejection_limit=0.5, spectrum_channels=16384, verbose=True, LFC=False, LFC_type='ICR', condition_options={}, peak_animation=True, source=0, exclude_last=False, two_tau=0.0, two_tau_unc=0.0, fit=''):#maybe loss-free counting (LFC)
